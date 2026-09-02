@@ -22,6 +22,7 @@ import com.hinnka.mycamera.ui.prefs.rememberUserPreferencesRepository
 import com.hinnka.mycamera.data.UserPreferences
 import com.hinnka.mycamera.ui.prefs.rememberPreference
 import com.hinnka.mycamera.ui.prefs.preferenceValue
+import com.hinnka.mycamera.camera.VariableApertureControl
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -230,6 +231,8 @@ private fun CameraParameter.defaultResetValue(): Float? {
         CameraParameter.EXPOSURE_COMPENSATION -> 0f
         CameraParameter.SHUTTER_SPEED -> DefaultShutterSpeedNs
         CameraParameter.APERTURE -> null
+        CameraParameter.VARIABLE_APERTURE ->
+            VariableApertureControl.fNumberByLevel(VariableApertureControl.DEFAULT_LEVEL)
         CameraParameter.ISO -> DefaultIso
         CameraParameter.FOCUS -> DefaultFocusDistance
         CameraParameter.WHITE_BALANCE -> null
@@ -1092,6 +1095,12 @@ fun CameraScreen(
                     CameraParameter.EXPOSURE_COMPENSATION -> state.exposureCompensation * evStep
                     CameraParameter.SHUTTER_SPEED -> state.shutterSpeed.toFloat()
                     CameraParameter.APERTURE -> apertureValue
+                    CameraParameter.VARIABLE_APERTURE ->
+                        if (state.isVariableApertureAuto) {
+                            state.physicalAperture?.takeIf { it > 0f } ?: state.variableApertureFNumber
+                        } else {
+                            state.variableApertureFNumber
+                        }
                     CameraParameter.ISO -> state.iso.toFloat()
                     CameraParameter.FOCUS -> state.focusDistance
                     CameraParameter.WHITE_BALANCE -> whiteBalanceCurrentValue
@@ -1100,6 +1109,7 @@ fun CameraScreen(
                     CameraParameter.EXPOSURE_COMPENSATION -> evRange.lower * evStep
                     CameraParameter.SHUTTER_SPEED -> state.getManualShutterSpeedRange().lower.toFloat()
                     CameraParameter.APERTURE -> state.availableApertures.firstOrNull() ?: apertureValue
+                    CameraParameter.VARIABLE_APERTURE -> VariableApertureControl.FNUMBERS.first()
                     CameraParameter.ISO -> state.getIsoRange().lower.toFloat()
                     CameraParameter.FOCUS -> 0f
                     CameraParameter.WHITE_BALANCE -> state.awbTemperatureMin.toFloat()
@@ -1108,6 +1118,7 @@ fun CameraScreen(
                     CameraParameter.EXPOSURE_COMPENSATION -> evRange.upper * evStep
                     CameraParameter.SHUTTER_SPEED -> state.getManualShutterSpeedRange().upper.toFloat()
                     CameraParameter.APERTURE -> state.availableApertures.lastOrNull() ?: apertureValue
+                    CameraParameter.VARIABLE_APERTURE -> VariableApertureControl.FNUMBERS.last()
                     CameraParameter.ISO -> state.getIsoRange().upper.toFloat()
                     CameraParameter.FOCUS -> state.minimumFocusDistance
                     CameraParameter.WHITE_BALANCE -> state.awbTemperatureMax.toFloat()
@@ -1116,12 +1127,16 @@ fun CameraScreen(
                     CameraParameter.EXPOSURE_COMPENSATION -> state.isAutoExposure && evRange.lower < evRange.upper
                     CameraParameter.SHUTTER_SPEED, CameraParameter.ISO -> true
                     CameraParameter.APERTURE -> state.isApertureAdjustable
+                    CameraParameter.VARIABLE_APERTURE ->
+                        state.supportsVariableAperture && !state.videoRecordingState.isRecording
+
                     CameraParameter.FOCUS -> state.minimumFocusDistance > 0f
                     CameraParameter.WHITE_BALANCE -> state.canAdjustWhiteBalance
                 },
                 isAutoMode = when (parameter) {
                     CameraParameter.SHUTTER_SPEED -> state.isShutterSpeedAuto
                     CameraParameter.APERTURE -> state.isApertureAuto
+                    CameraParameter.VARIABLE_APERTURE -> state.isVariableApertureAuto
                     CameraParameter.ISO -> state.isIsoAuto
                     CameraParameter.FOCUS -> state.isAutoFocus
                     CameraParameter.WHITE_BALANCE -> isWhiteBalanceAuto
@@ -1133,6 +1148,8 @@ fun CameraScreen(
                 isAutoModeToggleEnabled = when (parameter) {
                     CameraParameter.FOCUS -> state.minimumFocusDistance > 0f
                     CameraParameter.APERTURE -> state.isApertureAdjustable
+                    CameraParameter.VARIABLE_APERTURE ->
+                        state.supportsVariableAperture && !state.videoRecordingState.isRecording
                     else -> true
                 },
                 valueStep = evStep,
@@ -1152,6 +1169,10 @@ fun CameraScreen(
                         CameraParameter.EXPOSURE_COMPENSATION -> viewModel.setExposureCompensation((value / evStep).roundToInt())
                         CameraParameter.SHUTTER_SPEED -> viewModel.setShutterSpeed(value.toLong())
                         CameraParameter.APERTURE -> viewModel.setPhysicalAperture(value)
+                        CameraParameter.VARIABLE_APERTURE ->
+                            VariableApertureControl.levelByFNumber(value)
+                                .takeIf { it > 0 }
+                                ?.let(viewModel::setVariableApertureLevel)
                         CameraParameter.ISO -> viewModel.setIso(value.toInt())
                         CameraParameter.FOCUS -> viewModel.setFocusDistance(value)
                         CameraParameter.WHITE_BALANCE -> viewModel.setAwbTemperature(value.toInt())
@@ -1161,6 +1182,7 @@ fun CameraScreen(
                     when (parameter) {
                         CameraParameter.SHUTTER_SPEED -> viewModel.setShutterSpeedAuto(!state.isShutterSpeedAuto)
                         CameraParameter.APERTURE -> viewModel.setPhysicalApertureAuto(!state.isApertureAuto)
+                        CameraParameter.VARIABLE_APERTURE -> viewModel.setVariableApertureAuto(!state.isVariableApertureAuto)
                         CameraParameter.ISO -> viewModel.setIsoAuto(!state.isIsoAuto)
                         CameraParameter.WHITE_BALANCE -> {
                             if (showParameterRuler && selectedParameter == parameter && cameraId == state.currentCameraId) {
