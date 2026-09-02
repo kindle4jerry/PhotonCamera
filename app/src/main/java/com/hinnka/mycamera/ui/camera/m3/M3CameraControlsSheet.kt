@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.R
 import com.hinnka.mycamera.camera.CameraState
 import com.hinnka.mycamera.camera.MeteringMode
+import com.hinnka.mycamera.camera.VariableApertureControl
 import com.hinnka.mycamera.data.CameraUiStyle
 import com.hinnka.mycamera.ui.camera.CameraParameter
 import com.hinnka.mycamera.ui.camera.MeteringModeIcon
@@ -75,6 +76,7 @@ internal fun CameraState.hasNonProManualAdjustments(): Boolean =
         !isShutterSpeedAuto ||
         !isIsoAuto ||
         (isApertureAdjustable && !isApertureAuto) ||
+        (supportsVariableAperture && !isVariableApertureAuto) ||
         !isAutoFocus ||
         awbMode != CameraMetadata.CONTROL_AWB_MODE_AUTO ||
         meteringMode != MeteringMode.SYSTEM_DEFAULT
@@ -85,6 +87,7 @@ private fun CameraState.isParameterManuallyModified(parameter: CameraParameter):
             exposureCompensation != 0 || meteringMode != MeteringMode.SYSTEM_DEFAULT
         CameraParameter.SHUTTER_SPEED -> !isShutterSpeedAuto
         CameraParameter.APERTURE -> isApertureAdjustable && !isApertureAuto
+        CameraParameter.VARIABLE_APERTURE -> supportsVariableAperture && !isVariableApertureAuto
         CameraParameter.ISO -> !isIsoAuto
         CameraParameter.FOCUS -> !isAutoFocus
         CameraParameter.WHITE_BALANCE -> awbMode != CameraMetadata.CONTROL_AWB_MODE_AUTO
@@ -119,6 +122,7 @@ internal fun M3CameraControlsSheet(
 
     val availableParameters = remember(
         state.isApertureAdjustable,
+        state.supportsVariableAperture,
         state.minimumFocusDistance,
         state.canAdjustWhiteBalance,
         state.actualAwbTemperature
@@ -127,6 +131,7 @@ internal fun M3CameraControlsSheet(
             add(CameraParameter.EXPOSURE_COMPENSATION)
             add(CameraParameter.SHUTTER_SPEED)
             if (state.isApertureAdjustable) add(CameraParameter.APERTURE)
+            if (state.supportsVariableAperture) add(CameraParameter.VARIABLE_APERTURE)
             add(CameraParameter.ISO)
             if (state.minimumFocusDistance > 0f) add(CameraParameter.FOCUS)
             if (state.canAdjustWhiteBalance || state.actualAwbTemperature != null) {
@@ -155,6 +160,7 @@ internal fun M3CameraControlsSheet(
         if (!state.isShutterSpeedAuto) viewModel.setShutterSpeedAuto(true)
         if (!state.isIsoAuto) viewModel.setIsoAuto(true)
         if (state.isApertureAdjustable && !state.isApertureAuto) viewModel.setPhysicalApertureAuto(true)
+        if (state.supportsVariableAperture && !state.isVariableApertureAuto) viewModel.setVariableApertureAuto(true)
         if (!state.isAutoFocus) viewModel.setAutoFocus(true)
         if (state.awbMode != CameraMetadata.CONTROL_AWB_MODE_AUTO) {
             viewModel.setAwbMode(CameraMetadata.CONTROL_AWB_MODE_AUTO)
@@ -301,6 +307,12 @@ internal fun M3CameraControlsSheet(
                                         CameraParameter.EXPOSURE_COMPENSATION -> state.exposureCompensation * evStep
                                         CameraParameter.SHUTTER_SPEED -> state.shutterSpeed.toFloat()
                                         CameraParameter.APERTURE -> apertureValue
+                                        CameraParameter.VARIABLE_APERTURE ->
+                                            if (state.isVariableApertureAuto) {
+                                                state.physicalAperture?.takeIf { it > 0f } ?: state.variableApertureFNumber
+                                            } else {
+                                                state.variableApertureFNumber
+                                            }
                                         CameraParameter.ISO -> state.iso.toFloat()
                                         CameraParameter.FOCUS -> state.focusDistance
                                         CameraParameter.WHITE_BALANCE -> whiteBalanceCurrentValue
@@ -309,6 +321,7 @@ internal fun M3CameraControlsSheet(
                                         CameraParameter.EXPOSURE_COMPENSATION -> evRange.lower * evStep
                                         CameraParameter.SHUTTER_SPEED -> state.getManualShutterSpeedRange().lower.toFloat()
                                         CameraParameter.APERTURE -> state.availableApertures.firstOrNull() ?: apertureValue
+                                        CameraParameter.VARIABLE_APERTURE -> VariableApertureControl.FNUMBERS.first()
                                         CameraParameter.ISO -> state.getIsoRange().lower.toFloat()
                                         CameraParameter.FOCUS -> 0f
                                         CameraParameter.WHITE_BALANCE -> state.awbTemperatureMin.toFloat()
@@ -317,6 +330,7 @@ internal fun M3CameraControlsSheet(
                                         CameraParameter.EXPOSURE_COMPENSATION -> evRange.upper * evStep
                                         CameraParameter.SHUTTER_SPEED -> state.getManualShutterSpeedRange().upper.toFloat()
                                         CameraParameter.APERTURE -> state.availableApertures.lastOrNull() ?: apertureValue
+                                        CameraParameter.VARIABLE_APERTURE -> VariableApertureControl.FNUMBERS.last()
                                         CameraParameter.ISO -> state.getIsoRange().upper.toFloat()
                                         CameraParameter.FOCUS -> state.minimumFocusDistance
                                         CameraParameter.WHITE_BALANCE -> state.awbTemperatureMax.toFloat()
@@ -326,12 +340,15 @@ internal fun M3CameraControlsSheet(
                                             state.isAutoExposure && evRange.lower < evRange.upper
                                         CameraParameter.SHUTTER_SPEED, CameraParameter.ISO -> true
                                         CameraParameter.APERTURE -> state.isApertureAdjustable
+                                        CameraParameter.VARIABLE_APERTURE ->
+                                            state.supportsVariableAperture && !state.videoRecordingState.isRecording
                                         CameraParameter.FOCUS -> state.minimumFocusDistance > 0f
                                         CameraParameter.WHITE_BALANCE -> state.canAdjustWhiteBalance
                                     },
                                     isAutoMode = when (parameter) {
                                         CameraParameter.SHUTTER_SPEED -> state.isShutterSpeedAuto
                                         CameraParameter.APERTURE -> state.isApertureAuto
+                                        CameraParameter.VARIABLE_APERTURE -> state.isVariableApertureAuto
                                         CameraParameter.ISO -> state.isIsoAuto
                                         CameraParameter.FOCUS -> state.isAutoFocus
                                         CameraParameter.WHITE_BALANCE -> isWhiteBalanceAuto
@@ -346,6 +363,8 @@ internal fun M3CameraControlsSheet(
                                     isAutoModeToggleEnabled = when (parameter) {
                                         CameraParameter.FOCUS -> state.minimumFocusDistance > 0f
                                         CameraParameter.APERTURE -> state.isApertureAdjustable
+                                        CameraParameter.VARIABLE_APERTURE ->
+                                            state.supportsVariableAperture && !state.videoRecordingState.isRecording
                                         else -> true
                                     },
                                     isWarning = parameter == CameraParameter.SHUTTER_SPEED &&
@@ -371,6 +390,10 @@ internal fun M3CameraControlsSheet(
                                                 viewModel.setExposureCompensation((value / evStep).roundToInt())
                                             CameraParameter.SHUTTER_SPEED -> viewModel.setShutterSpeed(value.toLong())
                                             CameraParameter.APERTURE -> viewModel.setPhysicalAperture(value)
+                                            CameraParameter.VARIABLE_APERTURE ->
+                                                VariableApertureControl.levelByFNumber(value)
+                                                    .takeIf { it > 0 }
+                                                    ?.let(viewModel::setVariableApertureLevel)
                                             CameraParameter.ISO -> viewModel.setIso(value.toInt())
                                             CameraParameter.FOCUS -> viewModel.setFocusDistance(value)
                                             CameraParameter.WHITE_BALANCE -> viewModel.setAwbTemperature(value.toInt())
@@ -386,6 +409,8 @@ internal fun M3CameraControlsSheet(
                                                 viewModel.setShutterSpeedAuto(!state.isShutterSpeedAuto)
                                             CameraParameter.APERTURE ->
                                                 viewModel.setPhysicalApertureAuto(!state.isApertureAuto)
+                                            CameraParameter.VARIABLE_APERTURE ->
+                                                viewModel.setVariableApertureAuto(!state.isVariableApertureAuto)
                                             CameraParameter.ISO -> viewModel.setIsoAuto(!state.isIsoAuto)
                                             CameraParameter.WHITE_BALANCE -> {
                                                 if (visible && cameraId == state.currentCameraId) {
@@ -446,6 +471,7 @@ private fun M3ControlsTabPill(
             CameraParameter.EXPOSURE_COMPENSATION -> R.string.camera_parameter_exposure
             CameraParameter.SHUTTER_SPEED -> R.string.camera_parameter_shutter
             CameraParameter.APERTURE -> R.string.camera_parameter_aperture
+            CameraParameter.VARIABLE_APERTURE -> R.string.camera_parameter_variable_aperture
             CameraParameter.ISO -> R.string.camera_parameter_iso
             CameraParameter.FOCUS -> R.string.camera_parameter_focus
             CameraParameter.WHITE_BALANCE -> R.string.camera_parameter_white_balance

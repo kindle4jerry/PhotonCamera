@@ -468,6 +468,7 @@ internal fun M3ParameterControlBody(
             CameraParameter.EXPOSURE_COMPENSATION -> R.string.camera_parameter_exposure
             CameraParameter.SHUTTER_SPEED -> R.string.camera_parameter_shutter
             CameraParameter.APERTURE -> R.string.camera_parameter_aperture
+            CameraParameter.VARIABLE_APERTURE -> R.string.camera_parameter_variable_aperture
             CameraParameter.ISO -> R.string.camera_parameter_iso
             CameraParameter.FOCUS -> R.string.camera_parameter_focus
             CameraParameter.WHITE_BALANCE -> R.string.camera_parameter_white_balance

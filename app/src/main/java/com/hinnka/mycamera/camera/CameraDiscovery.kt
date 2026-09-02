@@ -1584,6 +1584,7 @@ class CameraDiscovery(private val context: Context) {
             isCustomLensId = isCustomLensId,
             minimumFocusDistance = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
             sensorSizeGroup = sensorSizeGroup,
+            supportsVariableAperture = VariableApertureControl.isSupported(characteristics)
         )
     }
 
