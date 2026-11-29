@@ -9,6 +9,7 @@ import android.graphics.RectF
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import com.google.ai.edge.litert.support.common.FileUtil
+import com.hinnka.mycamera.utils.PLog
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -22,6 +23,11 @@ import kotlin.math.min
  * Mirrors MediaPipe's face_detection_full_range graph: letterboxed 192x192 input in [-1, 1],
  * single-layer SSD anchors (stride 4, fixed size), sigmoid scores clipped at ±100 and weighted
  * NMS with IoU 0.3. All returned coordinates are normalized to the source bitmap.
+ *
+ * Backend ladder: the QNN HTP NPU first (default clocks, the preview power profile), the
+ * CPU/XNNPACK interpreter as the fallback. The CPU interpreter always validates the tensor
+ * contract; a failing NPU warm-up or a failing live NPU inference switches to CPU once and
+ * stays there for this detector's lifetime.
  */
 class BlazeFaceDetector(
     context: Context,
@@ -49,6 +55,7 @@ class BlazeFaceDetector(
     }
 
     companion object {
+        private const val TAG = "BlazeFaceDetector"
         const val DEFAULT_MODEL_ASSET = "blaze_face_full_range.tflite"
         private const val INPUT_SIZE = 192
         private const val GRID_SIZE = 48
@@ -60,20 +67,36 @@ class BlazeFaceDetector(
         private const val MIN_SUPPRESSION_THRESHOLD = 0.3f
     }
 
-    private val interpreter = Interpreter(
-        FileUtil.loadMappedFile(context.applicationContext, modelAsset),
-        Interpreter.Options().apply {
-            setNumThreads(2)
-            setUseXNNPACK(true)
-        },
-    )
-    private val regressorOutputIndex: Int
-    private val classifierOutputIndex: Int
+    private val appContext = context.applicationContext
+    private val resolvedModelAsset = modelAsset
+
+    /**
+     * The QNN HTP NPU model, or null when the detector runs on the CPU/XNNPACK fallback.
+     * The HTP graph is JIT-compiled when the model is created; one zero-input warm-up
+     * below verifies it end to end before any real frame reaches the NPU.
+     */
+    private var htpModel: QnnAccelerator.HtpModel? =
+        if (QnnAccelerator.isAvailable(appContext)) {
+            QnnAccelerator.createHtpModelFromAsset(
+                context = appContext,
+                tag = TAG,
+                assetName = modelAsset,
+                profile = QnnAccelerator.Profile.PREVIEW,
+            )
+        } else {
+            null
+        }
+
+    /** Always created first: the CPU interpreter validates the tensor contract. */
+    private var interpreter: Interpreter = createCpuInterpreter().also(::installContract)
+    private var regressorOutputIndex: Int = -1
+    private var classifierOutputIndex: Int = -1
 
     private val inputBitmap = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
     private val inputCanvas = Canvas(inputBitmap)
     private val inputPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val inputPixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+    private val inputFloats = FloatArray(INPUT_SIZE * INPUT_SIZE * 3)
     private val inputBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3 * 4)
         .order(ByteOrder.nativeOrder())
     private val regressors = Array(1) { Array(NUM_ANCHORS) { FloatArray(NUM_COORDS) } }
@@ -81,16 +104,80 @@ class BlazeFaceDetector(
     private val dstRect = RectF()
 
     init {
-        val input = interpreter.getInputTensor(0)
+        if (htpModel != null) {
+            try {
+                warmUp()
+                // The NPU takes over; the CPU interpreter is released and rebuilt only if a
+                // live NPU inference ever fails.
+                interpreter.close()
+                PLog.d(TAG, "BlazeFace backend: NPU/HTP")
+            } catch (error: Throwable) {
+                PLog.w(TAG, "BlazeFace NPU warm-up failed; using CPU/XNNPACK", error)
+                switchToCpu()
+            }
+        } else {
+            PLog.d(TAG, "BlazeFace backend: CPU/XNNPACK")
+        }
+    }
+
+    private fun createCpuInterpreter(): Interpreter = Interpreter(
+        FileUtil.loadMappedFile(appContext, resolvedModelAsset),
+        Interpreter.Options().apply {
+            setNumThreads(2)
+            setUseXNNPACK(true)
+        },
+    )
+
+    private fun installContract(target: Interpreter) {
+        val input = target.getInputTensor(0)
         check(input.dataType() == DataType.FLOAT32) { "BlazeFace input type changed" }
         check(input.shape().contentEquals(intArrayOf(1, INPUT_SIZE, INPUT_SIZE, 3))) {
             "BlazeFace input shape changed"
         }
-        check(interpreter.outputTensorCount == 2) { "BlazeFace output count changed" }
+        check(target.outputTensorCount == 2) { "BlazeFace output count changed" }
         val regressorShape = intArrayOf(1, NUM_ANCHORS, NUM_COORDS)
         val classifierShape = intArrayOf(1, NUM_ANCHORS, 1)
-        regressorOutputIndex = (0 until 2).first { interpreter.getOutputTensor(it).shape().contentEquals(regressorShape) }
-        classifierOutputIndex = (0 until 2).first { interpreter.getOutputTensor(it).shape().contentEquals(classifierShape) }
+        regressorOutputIndex = (0 until 2).first { target.getOutputTensor(it).shape().contentEquals(regressorShape) }
+        classifierOutputIndex = (0 until 2).first { target.getOutputTensor(it).shape().contentEquals(classifierShape) }
+    }
+
+    /** One inference on the zero-filled input; only the outputs' finiteness matters. */
+    private fun warmUp() {
+        val htp = requireNotNull(htpModel)
+        scatterNpuOutputs(htp.run(inputFloats))
+        check(scores[0][0][0].isFinite()) { "BlazeFace NPU warm-up produced a non-finite score" }
+    }
+
+    /** Scatters the flat NPU outputs into the nested arrays the decoder reads. */
+    private fun scatterNpuOutputs(outputs: Array<FloatArray>) {
+        val regressorFlat = outputs[regressorOutputIndex]
+        val scoreFlat = outputs[classifierOutputIndex]
+        for (anchor in 0 until NUM_ANCHORS) {
+            val regressor = regressors[0][anchor]
+            val base = anchor * NUM_COORDS
+            for (coordinate in 0 until NUM_COORDS) {
+                regressor[coordinate] = regressorFlat[base + coordinate]
+            }
+            scores[0][anchor][0] = scoreFlat[anchor]
+        }
+    }
+
+    private fun runCpu(input: FloatArray) {
+        inputBuffer.rewind()
+        inputBuffer.asFloatBuffer().put(input)
+        inputBuffer.rewind()
+        interpreter.runForMultipleInputsOutputs(
+            arrayOf<Any>(inputBuffer),
+            mapOf<Int, Any>(regressorOutputIndex to regressors, classifierOutputIndex to scores),
+        )
+    }
+
+    /** Drops the NPU model and rebuilds the CPU/XNNPACK interpreter; runs once per lifetime. */
+    private fun switchToCpu() {
+        htpModel?.close()
+        htpModel = null
+        interpreter.close()
+        interpreter = createCpuInterpreter().also(::installContract)
     }
 
     /** Not thread-safe; call from a single inference thread. */
@@ -123,18 +210,25 @@ class BlazeFaceDetector(
         if (drawable !== bitmap) drawable.recycle()
         inputBitmap.getPixels(inputPixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
 
-        inputBuffer.rewind()
+        var index = 0
         for (pixel in inputPixels) {
-            inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 127.5f - 1f)
-            inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 127.5f - 1f)
-            inputBuffer.putFloat((pixel and 0xFF) / 127.5f - 1f)
+            inputFloats[index++] = ((pixel shr 16) and 0xFF) / 127.5f - 1f
+            inputFloats[index++] = ((pixel shr 8) and 0xFF) / 127.5f - 1f
+            inputFloats[index++] = (pixel and 0xFF) / 127.5f - 1f
         }
-        inputBuffer.rewind()
 
-        interpreter.runForMultipleInputsOutputs(
-            arrayOf<Any>(inputBuffer),
-            mapOf<Int, Any>(regressorOutputIndex to regressors, classifierOutputIndex to scores),
-        )
+        val htp = htpModel
+        if (htp != null) {
+            try {
+                scatterNpuOutputs(htp.run(inputFloats))
+            } catch (error: Exception) {
+                PLog.w(TAG, "BlazeFace NPU inference failed; switching to CPU/XNNPACK", error)
+                switchToCpu()
+                runCpu(inputFloats)
+            }
+        } else {
+            runCpu(inputFloats)
+        }
 
         val candidates = decode()
         return weightedNonMaxSuppression(candidates).mapNotNull { raw ->
@@ -256,7 +350,9 @@ class BlazeFaceDetector(
     }
 
     override fun close() {
-        interpreter.close()
+        // With an NPU model the CPU interpreter was already released at warm-up success;
+        // either the NPU model or the live CPU interpreter owns the resources to release.
+        htpModel?.close() ?: interpreter.close()
         inputBitmap.recycle()
     }
 }

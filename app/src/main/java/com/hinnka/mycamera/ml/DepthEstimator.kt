@@ -29,6 +29,12 @@ import java.nio.channels.FileChannel
 class DepthEstimator(context: Context) {
     private var cpuInterpreter: Interpreter? = null
     private var gpuModel: LiteRtGpuModel? = null
+    private var htpModel: QnnAccelerator.HtpModel? = null
+
+    /** Once an HTP model fails to create or produces a degenerate result it is never retried. */
+    private var htpDisabled = false
+    private lateinit var appContext: Context
+    private lateinit var modelFile: File
     private var modelBuffer: MappedByteBuffer? = null
     private lateinit var contract: DepthModelContract
     private var isInitialized = false
@@ -40,6 +46,8 @@ class DepthEstimator(context: Context) {
             val modelFile = StartupTrace.measure("DepthEstimator.verifyModel") {
                 DepthModelManager.requireVerifiedModelFile(context)
             }
+            appContext = context.applicationContext
+            this.modelFile = modelFile
             val buffer = StartupTrace.measure("DepthEstimator.mapModelFile") {
                 FileInputStream(modelFile).channel.use { channel ->
                     channel.map(FileChannel.MapMode.READ_ONLY, 0L, channel.size())
@@ -54,14 +62,23 @@ class DepthEstimator(context: Context) {
                         it.outputTensorCount == 1
                 ) { "Depth model does not match the Depth Anything 3 contract" }
             }
-            gpuModel = createGpuModel(context, modelFile)
-            if (gpuModel == null) {
+            // Backend ladder: QNN HTP NPU -> LiteRT GPU -> CPU/XNNPACK, exactly one active.
+            htpModel = createHtpModel()
+            if (htpModel == null) {
+                gpuModel = createGpuModel(appContext, modelFile)
+            }
+            if (htpModel == null && gpuModel == null) {
                 cpuInterpreter = createCpuInterpreter(buffer)
             }
             isInitialized = true
+            val backend = when {
+                htpModel != null -> "NPU"
+                gpuModel != null -> "GPU"
+                else -> "CPU"
+            }
             PLog.d(
                 TAG,
-                "Depth model ready: backend=${if (gpuModel != null) "GPU" else "CPU"} " +
+                "Depth model ready: backend=$backend " +
                     "input=${contract.inputWidth}x${contract.inputHeight} output=${contract.outputWidth}x${contract.outputHeight} " +
                     "inputLayout=${if (contract.inputChannelsFirst) "NCHW" else "NHWC"}"
             )
@@ -69,6 +86,50 @@ class DepthEstimator(context: Context) {
             close()
             PLog.e(TAG, "Error initializing depth model", e)
         }
+    }
+
+    /**
+     * The QNN HTP NPU model over the user-installed depth file, or null when the NPU lane
+     * is unavailable. The JIT compilation runs wherever this estimator is created (the
+     * prewarm path), so the one-time cost never lands on an interaction.
+     */
+    private fun createHtpModel(): QnnAccelerator.HtpModel? {
+        if (htpDisabled || !QnnAccelerator.isAvailable(appContext)) {
+            htpDisabled = true
+            return null
+        }
+        val model = QnnAccelerator.createHtpModelFromFile(
+            context = appContext,
+            tag = TAG,
+            file = modelFile,
+            profile = QnnAccelerator.Profile.EDIT,
+        )
+        if (model == null) {
+            htpDisabled = true
+            return null
+        }
+        return try {
+            warmUp(model)
+            model
+        } catch (error: Exception) {
+            PLog.w(TAG, "QNN HTP unavailable for the depth model, falling back to GPU", error)
+            model.close()
+            htpDisabled = true
+            null
+        }
+    }
+
+    /**
+     * One zero image through the NPU graph. A uniform input has no depth contrast, so the
+     * warm-up only verifies buffer sizes and finiteness; the degenerate-range check runs
+     * on real inputs.
+     */
+    private fun warmUp(target: QnnAccelerator.HtpModel) {
+        val outputs = target.run(floatInput(IntArray(contract.inputWidth * contract.inputHeight)))
+        check(outputs.size == 1 && outputs[0].size == contract.outputWidth * contract.outputHeight) {
+            "Depth NPU output size changed: ${outputs.size}x${outputs.firstOrNull()?.size}"
+        }
+        check(outputs[0].all { it.isFinite() }) { "Depth NPU warm-up produced non-finite values" }
     }
 
     private fun createGpuModel(context: Context, file: File): LiteRtGpuModel? {
@@ -118,12 +179,50 @@ class DepthEstimator(context: Context) {
             (inputBitmap.width > inputBitmap.height) != (contract.inputWidth > contract.inputHeight)
         return try {
             val pixels = readModelInputPixels(inputBitmap, rotate)
-            val raw = runGpu(pixels) ?: runCpu(pixels)
+            val raw = runHtp(pixels) ?: runGpu(pixels) ?: runCpu(pixels)
             val map = normalize(depthToDisparity(raw), contract.outputWidth, contract.outputHeight)
             if (rotate) rotateBack(map) else map
         } catch (e: Exception) {
             PLog.e(TAG, "Error during depth model inference", e)
             null
+        }
+    }
+
+    /**
+     * Returns null when no HTP model is active. A real-input HTP result without a finite,
+     * non-constant range is a delegate failure: the HTP model is dropped for the rest of this
+     * estimator's lifetime and the GPU path (or CPU) takes over, mirroring [runGpu].
+     */
+    private fun runHtp(pixels: IntArray): FloatArray? {
+        val htp = htpModel ?: return null
+        val outputs = htp.run(floatInput(pixels))
+        check(outputs.size == 1) { "Depth NPU model must have one output" }
+        val output = outputs[0]
+        var min = Float.POSITIVE_INFINITY
+        var max = Float.NEGATIVE_INFINITY
+        var finite = true
+        for (value in output) {
+            if (!value.isFinite()) {
+                finite = false
+                break
+            }
+            if (value < min) min = value
+            if (value > max) max = value
+        }
+        if (finite && max > min) return output
+        PLog.e(TAG, "HTP depth output is degenerate (finite=$finite min=$min max=$max); switching to GPU")
+        dropHtpToFallback()
+        return null
+    }
+
+    /** Drops the HTP backend and guarantees that a GPU or CPU backend exists for the next run. */
+    private fun dropHtpToFallback() {
+        htpModel?.close()
+        htpModel = null
+        htpDisabled = true
+        gpuModel = createGpuModel(appContext, modelFile)
+        if (gpuModel == null && cpuInterpreter == null) {
+            cpuInterpreter = createCpuInterpreter(modelBuffer!!)
         }
     }
 
@@ -287,6 +386,8 @@ class DepthEstimator(context: Context) {
     }
 
     fun close() {
+        htpModel?.close()
+        htpModel = null
         gpuModel?.close()
         gpuModel = null
         cpuInterpreter?.close()

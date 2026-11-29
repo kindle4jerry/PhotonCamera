@@ -109,6 +109,37 @@ android {
         noCompress += "tflite"
     }
 
+    packaging {
+        // Qualcomm NPU (JIT): libQnnHtpPrepare.so and every other Hexagon generation's
+        // Skel/Stub pair stay out - the LiteRT compiler plugin embeds the QNN lowering, and
+        // this build targets the SM8750 (8 Elite) HTP v79 only. Devices without a v79 HTP
+        // fail the runtime capability probe and run the models on GPU/CPU instead.
+        // useLegacyPackaging keeps the QAIRT .so files uncompressed on disk so the QNN
+        // backend can dlopen them from nativeLibraryDir.
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += listOf(
+                "**/libQnnDsp.so",
+                "**/libQnnDspV65Skel.so",
+                "**/libQnnDspV65Stub.so",
+                "**/libQnnDspV66Skel.so",
+                "**/libQnnDspV66Stub.so",
+                "**/libQnnGpu.so",
+                "**/libQnnHtpPrepare.so",
+                "**/libQnnHtpV68Skel.so",
+                "**/libQnnHtpV68Stub.so",
+                "**/libQnnHtpV69Skel.so",
+                "**/libQnnHtpV69Stub.so",
+                "**/libQnnHtpV73Skel.so",
+                "**/libQnnHtpV73Stub.so",
+                "**/libQnnHtpV75Skel.so",
+                "**/libQnnHtpV75Stub.so",
+                "**/libQnnHtpV81Skel.so",
+                "**/libQnnHtpV81Stub.so",
+            )
+        }
+    }
+
     sourceSets {
         getByName("dev") {
             java {
@@ -216,4 +247,11 @@ dependencies {
     implementation("com.google.ai.edge.litert:litert:2.3.2")
     implementation("com.google.ai.edge.litert:litert-gpu:2.3.2")
     implementation("com.google.ai.edge.litert:litert-support:2.3.2")
+
+    // Qualcomm NPU lane for the same CompiledModel API: the LiteRT compiler plugin and
+    // dispatch library (Accelerator.NPU) plus the QAIRT runtime libraries it drives.
+    // The QAIRT version matches the one the litert-npu-runtime-qualcomm 2.3.2 samples pin
+    // (2.50.0.260828); packaging keeps only the SM8750 HTP v79 Skel/Stub pair.
+    implementation("com.google.ai.edge.litert:litert-npu-runtime-qualcomm:2.3.2")
+    implementation("com.qualcomm.qti:qnn-runtime:2.50.0")
 }

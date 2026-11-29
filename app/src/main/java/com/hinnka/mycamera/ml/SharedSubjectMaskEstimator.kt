@@ -24,9 +24,9 @@ import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 
 /**
- * Owns the bundled U2NetP model on one thread for its complete lifetime.
- * The LiteRT GPU compiled model is preferred; the CPU / XNNPACK interpreter replaces
- * it when the GPU accelerator is unavailable, fails to compile, or a GPU inference fails.
+ * Owns the bundled U2NetP model on one thread for its complete lifetime. The backend
+ * ladder is QNN HTP NPU -> LiteRT GPU -> CPU/XNNPACK; a tier that is unavailable, fails
+ * to compile, or fails an inference is disabled for the process and not retried.
  */
 object SharedSubjectMaskEstimator {
     private const val TAG = "SharedSubjectMaskEstimator"
@@ -44,21 +44,36 @@ object SharedSubjectMaskEstimator {
 
     private sealed interface LoadedModel {
         val backend: String
-        val isGpu: Boolean
+
+        /** Accelerated backends retry on a lower tier when a run fails; the CPU model is terminal. */
+        val isAccelerator: Boolean
         fun run(input: FloatArray): FloatArray
         fun close()
     }
 
+    private class QnnModel(private val htp: QnnAccelerator.HtpModel) : LoadedModel {
+        override val backend = "NPU/HTP"
+        override val isAccelerator = true
+
+        override fun run(input: FloatArray): FloatArray {
+            val outputs = htp.run(input)
+            check(outputs.size == 1) { "U2NetP NPU model must have one output" }
+            return outputs[0]
+        }
+
+        override fun close() = htp.close()
+    }
+
     private class GpuModel(private val runner: LiteRtGpuModel) : LoadedModel {
         override val backend = "GPU"
-        override val isGpu = true
+        override val isAccelerator = true
         override fun run(input: FloatArray): FloatArray = runner.run(input)
         override fun close() = runner.close()
     }
 
     private class CpuModel(private val interpreter: Interpreter) : LoadedModel {
         override val backend = "CPU/XNNPACK"
-        override val isGpu = false
+        override val isAccelerator = false
 
         override fun run(input: FloatArray): FloatArray {
             val values = FloatArray(MODEL_SIZE * MODEL_SIZE)
@@ -70,8 +85,9 @@ object SharedSubjectMaskEstimator {
     }
 
     // Access, including initialization and destruction, is confined to the dispatcher:
-    // the GPU model is created, run and closed on one thread.
+    // the accelerated models are created, run and closed on one thread.
     private var model: LoadedModel? = null
+    private var qnnDisabled = false
     private var gpuDisabled = false
 
     suspend fun estimateMask(context: Context, inputBitmap: Bitmap, depthMap: RelativeDepthMap): SubjectMask? {
@@ -118,33 +134,45 @@ object SharedSubjectMaskEstimator {
     }
 
     /**
-     * Runs on the loaded backend. A failed GPU inference, including an invalid
-     * output, disables the GPU delegate for the process and repeats on CPU.
+     * Runs on the loaded backend. A failed accelerated inference, including an invalid
+     * output, disables that backend for the process and repeats on the next lower tier.
      */
     private fun infer(context: Context, inputBitmap: Bitmap, crop: DepthSubjectCropPlanner.Crop): SubjectMask {
         val loaded = model ?: createModel(context).also { model = it }
-        if (!loaded.isGpu) return runInference(loaded, inputBitmap, crop)
+        if (!loaded.isAccelerator) return runInference(loaded, inputBitmap, crop)
         return try {
             runInference(loaded, inputBitmap, crop)
         } catch (error: Exception) {
-            PLog.w(TAG, "U2NetP GPU inference failed; switching to CPU/XNNPACK", error)
-            gpuDisabled = true
+            PLog.w(TAG, "U2NetP ${loaded.backend} inference failed; falling back", error)
+            when (loaded) {
+                is GpuModel -> gpuDisabled = true
+                is QnnModel -> qnnDisabled = true
+                else -> Unit
+            }
             model = null
             loaded.close()
-            val cpu = createModel(context).also { model = it }
-            runInference(cpu, inputBitmap, crop)
+            val fallback = createModel(context).also { model = it }
+            runInference(fallback, inputBitmap, crop)
         }
     }
 
     private fun createModel(context: Context): LoadedModel {
         val startedAt = SystemClock.elapsedRealtime()
-        val modelBuffer = context.assets.openFd(MODEL_ASSET).use { descriptor ->
+        val appContext = context.applicationContext
+        val modelBuffer = appContext.assets.openFd(MODEL_ASSET).use { descriptor ->
             FileInputStream(descriptor.fileDescriptor).channel.use { channel ->
                 channel.map(FileChannel.MapMode.READ_ONLY, descriptor.startOffset, descriptor.declaredLength)
             }
         }
+        if (!qnnDisabled) {
+            createQnnModel(appContext, modelBuffer)?.let { loaded ->
+                logReady(loaded, startedAt)
+                return loaded
+            }
+            qnnDisabled = true
+        }
         if (!gpuDisabled) {
-            createGpuModel(context, modelBuffer)?.let { loaded ->
+            createGpuModel(appContext, modelBuffer)?.let { loaded ->
                 logReady(loaded, startedAt)
                 return loaded
             }
@@ -164,6 +192,34 @@ object SharedSubjectMaskEstimator {
         val loaded = CpuModel(interpreter)
         logReady(loaded, startedAt)
         return loaded
+    }
+
+    /** The QNN HTP NPU model, or null when the NPU lane is unavailable or fails its warm-up. */
+    private fun createQnnModel(
+        appContext: Context,
+        modelBuffer: java.nio.MappedByteBuffer,
+    ): LoadedModel? {
+        val htp = QnnAccelerator.createHtpModelFromAsset(
+            context = appContext,
+            tag = TAG,
+            assetName = MODEL_ASSET,
+            profile = QnnAccelerator.Profile.EDIT,
+        ) ?: return null
+        return try {
+            // The tensor contract is checked on the plain interpreter: the compiled model
+            // exposes buffer sizes but not shapes or element types.
+            Interpreter(modelBuffer, Interpreter.Options().setUseXNNPACK(false)).use(::validateTensors)
+            val outputs = htp.run(FloatArray(MODEL_SIZE * MODEL_SIZE * CHANNEL_COUNT))
+            check(outputs.size == 1 && outputs[0].size == MODEL_SIZE * MODEL_SIZE) {
+                "U2NetP NPU output size changed: ${outputs.size}x${outputs.firstOrNull()?.size}"
+            }
+            check(outputs[0].all { it.isFinite() }) { "U2NetP NPU warm-up produced non-finite values" }
+            QnnModel(htp)
+        } catch (error: Exception) {
+            PLog.w(TAG, "U2NetP NPU accelerator unavailable; trying the next backend", error)
+            htp.close()
+            null
+        }
     }
 
     /** The GPU compiled model, or null when the accelerator is unavailable or fails to compile / validate. */
@@ -213,7 +269,7 @@ object SharedSubjectMaskEstimator {
 
     private fun logReady(loaded: LoadedModel, startedAt: Long) {
         PLog.d(TAG, "U2NetP ready: backend=${loaded.backend}" +
-            (if (!loaded.isGpu) " threads=$CPU_THREADS" else "") +
+            (if (!loaded.isAccelerator) " threads=$CPU_THREADS" else "") +
             " init=${SystemClock.elapsedRealtime() - startedAt}ms")
     }
 

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Rect
 import android.opengl.GLES30
 import android.opengl.GLES31
+import com.hinnka.mycamera.ml.QnnAccelerator
 import com.hinnka.mycamera.processor.GlesComputeWorkGroup
 import com.hinnka.mycamera.processor.GlesGpuCompletion
 import com.hinnka.mycamera.processor.GlesGpuScheduler
@@ -1418,7 +1419,12 @@ internal class DngPhotonProfileGainTableAlgorithm {
     private var cellSamplesProgram = 0
     private val photonPrograms = IntArray(DngPhotonLocalToneMapGpuShaders.Pass.entries.size)
     private var hdrNetInputProgram = 0
-    private var hdrNetInterpreter: Interpreter? = null
+
+    /**
+     * The HDRNet inference lane, created once per process: the QNN HTP NPU model when the
+     * NPU lane compiles, otherwise the CPU/XNNPACK interpreter.
+     */
+    private var hdrNetLane: HdrNetLane? = null
 
     fun initialize(mode: Mode): Boolean {
         return when (mode) {
@@ -1463,8 +1469,8 @@ internal class DngPhotonProfileGainTableAlgorithm {
     }
 
     fun release() {
-        hdrNetInterpreter?.close()
-        hdrNetInterpreter = null
+        hdrNetLane?.close()
+        hdrNetLane = null
         if (hdrNetInputProgram != 0) GLES31.glDeleteProgram(hdrNetInputProgram)
         hdrNetInputProgram = 0
         if (cellSamplesProgram != 0) GLES31.glDeleteProgram(cellSamplesProgram)
@@ -1519,7 +1525,7 @@ internal class DngPhotonProfileGainTableAlgorithm {
             sourceToShortGain = input.sourceToShortGain,
             samplingArea = samplingArea,
         ) ?: return null
-        val interpreter = ensureHdrNetInterpreter(input.context) ?: return null
+        val lane = ensureHdrNetLane(input.context) ?: return null
         val activeWarpParameters = ArrayList<Float>()
         input.warpRectilinear
             ?.takeIf { it.isNotEmpty() && it.size % DngWarpRectilinear.RECORD_SIZE == 0 }
@@ -1627,11 +1633,6 @@ internal class DngPhotonProfileGainTableAlgorithm {
                 activeWarpParameters.size / DngWarpRectilinear.SINGLE_PLANE_SIZE,
             )
             val dehazeTuning = PhotonCoreImagingTuning.dehaze.normalized()
-            val modelInputBuffer = ByteBuffer.allocateDirect(inputByteCount)
-                .order(ByteOrder.nativeOrder())
-            val modelOutputBuffer = ByteBuffer.allocateDirect(
-                DngPhotonProfileGainTableGenerator.HDRNET_OUTPUT_FLOAT_COUNT * Float.SIZE_BYTES,
-            ).order(ByteOrder.nativeOrder())
 
             // A candidate owns all data derived from its input exposure. In particular,
             // scaling an already-clipped tensor or reusing the previous inference/Dehaze
@@ -1708,16 +1709,7 @@ internal class DngPhotonProfileGainTableAlgorithm {
                     "lastShortIntensity=${(plan.pointCount - 1f) / (plan.pointCount * plan.mapInputRangeScale)} " +
                     "source=${linearRgbTextureWidth}x$linearRgbTextureHeight")
                 val modelInput = preparedInput.copyOf(inputFloatCount)
-                modelInputBuffer.clear()
-                modelInputBuffer.asFloatBuffer().put(modelInput)
-                modelInputBuffer.rewind()
-                modelOutputBuffer.clear()
-                interpreter.run(modelInputBuffer, modelOutputBuffer)
-                modelOutputBuffer.rewind()
-                val coefficients = FloatArray(
-                    DngPhotonProfileGainTableGenerator.HDRNET_OUTPUT_FLOAT_COUNT,
-                )
-                modelOutputBuffer.asFloatBuffer().get(coefficients)
+                val coefficients = lane.runCoefficients(modelInput)
                 val evaluation = DngPhotonProfileGainTableGenerator.evaluateHdrNetDehaze(
                     plan = plan,
                     coefficients = coefficients,
@@ -2856,64 +2848,149 @@ internal class DngPhotonProfileGainTableAlgorithm {
         }
     }
 
-    private fun ensureHdrNetInterpreter(context: Context): Interpreter? {
-        hdrNetInterpreter?.let { return it }
-        return runCatching {
-            val candidate = Interpreter(
-                FileUtil.loadMappedFile(context.applicationContext, HDRNET_MODEL_ASSET),
-                Interpreter.Options().apply {
-                    setNumThreads(4)
-                    setUseXNNPACK(true)
-                },
+    /** HDRNet inference lane: the QNN HTP NPU model, or the CPU/XNNPACK interpreter. */
+    private sealed interface HdrNetLane {
+        /** One inference over [input]; returns the HDRNet coefficient grid. */
+        fun runCoefficients(input: FloatArray): FloatArray
+        fun close()
+    }
+
+    private class HdrNetHtpLane(private val htp: QnnAccelerator.HtpModel) : HdrNetLane {
+        override fun runCoefficients(input: FloatArray): FloatArray {
+            val outputs = htp.run(input)
+            check(outputs.size == 1) { "HDRNet NPU model must have one output" }
+            return outputs[0]
+        }
+
+        override fun close() = htp.close()
+    }
+
+    private class HdrNetCpuLane(
+        private val interpreter: Interpreter,
+    ) : HdrNetLane {
+        private val inputBuffer = ByteBuffer.allocateDirect(
+            DngPhotonProfileGainTableGenerator.HDRNET_INPUT_WIDTH *
+                DngPhotonProfileGainTableGenerator.HDRNET_INPUT_HEIGHT * 4 * Float.SIZE_BYTES,
+        ).order(ByteOrder.nativeOrder())
+        private val outputBuffer = ByteBuffer.allocateDirect(
+            DngPhotonProfileGainTableGenerator.HDRNET_OUTPUT_FLOAT_COUNT * Float.SIZE_BYTES,
+        ).order(ByteOrder.nativeOrder())
+
+        override fun runCoefficients(input: FloatArray): FloatArray {
+            inputBuffer.clear()
+            inputBuffer.asFloatBuffer().put(input)
+            inputBuffer.rewind()
+            outputBuffer.clear()
+            interpreter.run(inputBuffer, outputBuffer)
+            outputBuffer.rewind()
+            val coefficients = FloatArray(
+                DngPhotonProfileGainTableGenerator.HDRNET_OUTPUT_FLOAT_COUNT,
             )
-            try {
-                check(candidate.inputTensorCount == 1) {
-                    "HDRNet input tensor count changed: ${candidate.inputTensorCount}"
+            outputBuffer.asFloatBuffer().get(coefficients)
+            return coefficients
+        }
+
+        override fun close() = interpreter.close()
+    }
+
+    private fun ensureHdrNetLane(context: Context): HdrNetLane? {
+        hdrNetLane?.let { return it }
+        return runCatching {
+            // Backend ladder: the QNN HTP NPU first. The JIT compilation of the bundled
+            // model happens on the first lane creation of the process, before a capture
+            // depends on it.
+            QnnAccelerator.createHtpModelFromAsset(
+                context = context,
+                tag = TAG,
+                assetName = HDRNET_MODEL_ASSET,
+                profile = QnnAccelerator.Profile.EDIT,
+            )?.let { htp ->
+                try {
+                    // The tensor contract is checked on the plain interpreter: the compiled
+                    // model exposes buffer sizes but not shapes or element types.
+                    Interpreter(
+                        FileUtil.loadMappedFile(context.applicationContext, HDRNET_MODEL_ASSET),
+                        Interpreter.Options().setUseXNNPACK(false),
+                    ).use(::validateHdrNetModel)
+                    warmUpHdrNetLane(htp)
+                    HdrNetHtpLane(htp).also { lane ->
+                        hdrNetLane = lane
+                        PLog.i(TAG, "MGC HDRNet loaded: backend=NPU/HTP asset=$HDRNET_MODEL_ASSET")
+                    }
+                } catch (error: Throwable) {
+                    PLog.w(TAG, "MGC HDRNet NPU path failed; using CPU/XNNPACK", error)
+                    htp.close()
+                    null
                 }
-                check(candidate.outputTensorCount == 1) {
-                    "HDRNet output tensor count changed: ${candidate.outputTensorCount}"
-                }
-                val modelInput = candidate.getInputTensor(0)
-                val modelOutput = candidate.getOutputTensor(0)
-                check(modelInput.dataType() == DataType.FLOAT32)
-                check(
-                    modelInput.shape().contentEquals(
-                        intArrayOf(
-                            1,
-                            DngPhotonProfileGainTableGenerator.HDRNET_INPUT_HEIGHT,
-                            DngPhotonProfileGainTableGenerator.HDRNET_INPUT_WIDTH,
-                            4,
-                        ),
-                    ),
-                ) { "HDRNet input shape changed: ${modelInput.shape().contentToString()}" }
-                check(modelOutput.dataType() == DataType.FLOAT32)
-                check(
-                    modelOutput.shape().contentEquals(
-                        intArrayOf(
-                            1,
-                            DngPhotonProfileGainTableGenerator.HDRNET_GRID_HEIGHT,
-                            DngPhotonProfileGainTableGenerator.HDRNET_GRID_WIDTH,
-                            DngPhotonProfileGainTableGenerator.HDRNET_GRID_DEPTH,
-                            1,
-                            DngPhotonProfileGainTableGenerator.HDRNET_COEFFICIENT_COUNT,
-                        ),
-                    ),
-                ) { "HDRNet output shape changed: ${modelOutput.shape().contentToString()}" }
-                hdrNetInterpreter = candidate
-                PLog.i(
-                    TAG,
-                    "MGC HDRNet loaded: asset=$HDRNET_MODEL_ASSET input=" +
-                        "${modelInput.shape().contentToString()} output=" +
-                        modelOutput.shape().contentToString(),
+            } ?: run {
+                val candidate = Interpreter(
+                    FileUtil.loadMappedFile(context.applicationContext, HDRNET_MODEL_ASSET),
+                    Interpreter.Options().apply {
+                        setNumThreads(4)
+                        setUseXNNPACK(true)
+                    },
                 )
-                candidate
-            } catch (error: Throwable) {
-                candidate.close()
-                throw error
+                try {
+                    validateHdrNetModel(candidate)
+                    HdrNetCpuLane(candidate).also { lane ->
+                        hdrNetLane = lane
+                        PLog.i(TAG, "MGC HDRNet loaded: backend=CPU/XNNPACK asset=$HDRNET_MODEL_ASSET")
+                    }
+                } catch (error: Throwable) {
+                    candidate.close()
+                    throw error
+                }
             }
         }.onFailure { error ->
             PLog.e(TAG, "Unable to initialize MGC HDRNet", error)
         }.getOrNull()
+    }
+
+    private fun validateHdrNetModel(candidate: Interpreter) {
+        check(candidate.inputTensorCount == 1) {
+            "HDRNet input tensor count changed: ${candidate.inputTensorCount}"
+        }
+        check(candidate.outputTensorCount == 1) {
+            "HDRNet output tensor count changed: ${candidate.outputTensorCount}"
+        }
+        val modelInput = candidate.getInputTensor(0)
+        val modelOutput = candidate.getOutputTensor(0)
+        check(modelInput.dataType() == DataType.FLOAT32)
+        check(
+            modelInput.shape().contentEquals(
+                intArrayOf(
+                    1,
+                    DngPhotonProfileGainTableGenerator.HDRNET_INPUT_HEIGHT,
+                    DngPhotonProfileGainTableGenerator.HDRNET_INPUT_WIDTH,
+                    4,
+                ),
+            ),
+        ) { "HDRNet input shape changed: ${modelInput.shape().contentToString()}" }
+        check(modelOutput.dataType() == DataType.FLOAT32)
+        check(
+            modelOutput.shape().contentEquals(
+                intArrayOf(
+                    1,
+                    DngPhotonProfileGainTableGenerator.HDRNET_GRID_HEIGHT,
+                    DngPhotonProfileGainTableGenerator.HDRNET_GRID_WIDTH,
+                    DngPhotonProfileGainTableGenerator.HDRNET_GRID_DEPTH,
+                    1,
+                    DngPhotonProfileGainTableGenerator.HDRNET_COEFFICIENT_COUNT,
+                ),
+            ),
+        ) { "HDRNet output shape changed: ${modelOutput.shape().contentToString()}" }
+    }
+
+    /** One zero-input inference through the NPU graph; verifies buffer sizes and finiteness. */
+    private fun warmUpHdrNetLane(htp: QnnAccelerator.HtpModel) {
+        val inputCount = DngPhotonProfileGainTableGenerator.HDRNET_INPUT_WIDTH *
+            DngPhotonProfileGainTableGenerator.HDRNET_INPUT_HEIGHT * 4
+        val outputs = htp.run(FloatArray(inputCount))
+        check(outputs.size == 1) { "HDRNet NPU model must have one output" }
+        check(
+            outputs[0].size == DngPhotonProfileGainTableGenerator.HDRNET_OUTPUT_FLOAT_COUNT
+        ) { "HDRNet NPU output size changed: ${outputs[0].size}" }
+        check(outputs[0].all { it.isFinite() }) { "MGC HDRNet NPU warm-up produced non-finite coefficients" }
     }
 
     private fun uploadProfileGainTableTexture(map: DngProfileGainTableMap): Int? {
